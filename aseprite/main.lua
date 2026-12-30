@@ -3,7 +3,8 @@
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 -- Lets Claude paint in the open Aseprite window while you watch. Starts with Aseprite.
--- Runs each tools/live/in.lua that appears in the project folder, a stroke at a time, then reports in out.txt.
+-- Runs each tools/live/in.lua that appears in the project folder, a stroke at a time, then leaves a picture of the
+-- result in preview.png and reports in out.txt. Strokes can only draw: see "What strokes may use" below.
 -- View > Live Painting turns it on and off; the status bar says when something is being painted.
 
 local prefs, timer, job, label, tipped
@@ -31,37 +32,107 @@ local function report(text)
   if f then f:write(text .. "\n"); f:close() end
 end
 
--- Helpers the incoming strokes can use.
-local env = setmetatable({}, { __index = _G })
-function env.c(ramp, step)                                           -- palette index of a named colour
-  local row = config.ramps[ramp] or error("no ramp called " .. tostring(ramp) .. " in live_painting.json")
-  return 1 + math.floor(row) * math.floor(config.steps) + step
+-- What strokes may use: these helpers and plain Lua. Not app, io, os, load or any Aseprite object, since through those
+-- a script could reach other files and programs. Never hand one of them out from a helper.
+local target, layer                                                  -- what is being painted
+
+local function focus()                                               -- the user may have clicked elsewhere meanwhile
+  if not target then target, layer = app.sprite or error("no drawing is open: start with edit(name)"), app.layer end
+  if app.sprite ~= target then app.sprite = target end
 end
-function env.edit(name, layer)                                       -- open a texture, or switch to it
-  local path = app.fs.joinPath(prefs.root, config.art, name .. ".aseprite")
-  local s
-  for _, open in ipairs(app.sprites) do if open.filename == path then s = open end end
-  s = s or app.open(path)
-  app.sprite = s
-  for _, l in ipairs(s.layers) do if l.name == (layer or config.layer) then app.layer = l end end
-  label, tipped = name, nil
-  return s
+local function whole(...)
+  for _, n in ipairs{ ... } do
+    if type(n) ~= "number" or n ~= math.floor(n) then error("expected a whole number, got " .. tostring(n), 3) end
+  end
 end
-local function stroke(tool, color, points)                           -- undoable, on the current layer
+local function stroke(tool, color, points)                           -- undoable
+  focus()
   app.useTool{ tool = tool, color = Color{ index = color }, brush = Brush(1), points = points,
-    layer = app.layer, frame = app.frame }
+    layer = layer, frame = app.frame }
 end
-function env.dot(x, y, color) stroke("pencil", color, { Point(x, y) }) end
-function env.line(x0, y0, x1, y1, color) stroke("line", color, { Point(x0, y0), Point(x1, y1) }) end
-function env.rect(x, y, w, h, color)
-  stroke("filled_rectangle", color, { Point(x, y), Point(x + w - 1, y + h - 1) })
+local function line(x0, y0, x1, y1, color) stroke("line", color, { Point(x0, y0), Point(x1, y1) }) end
+
+local function copy(from)
+  local to = {}
+  for k, v in pairs(from) do to[k] = v end
+  return to
 end
-function env.pause() coroutine.yield() end                           -- show progress, carry on next tick
-function env.save() app.sprite:saveAs(app.sprite.filename) end
+
+local function helpers()                                             -- fresh for every script
+  local env = { math = copy(math), string = copy(string), table = copy(table), assert = assert, error = error,
+    ipairs = ipairs, next = next, pairs = pairs, select = select, tonumber = tonumber, tostring = tostring,
+    type = type }
+  function env.c(ramp, step)                                         -- palette index of a named colour
+    local row = config.ramps[ramp] or error("no ramp called " .. tostring(ramp) .. " in live_painting.json", 2)
+    return 1 + math.floor(row) * math.floor(config.steps) + step
+  end
+  function env.edit(name, on)                                        -- open a drawing, or switch to it
+    if type(name) ~= "string" or name:find("[%c\\:]") or name:find("^/") or ("/" .. name .. "/"):find("/%.%.?/") then
+      error("edit takes the name of a drawing in the art folder", 2)
+    end
+    local path = app.fs.joinPath(prefs.root, config.art, name .. ".aseprite")
+    if not app.fs.isFile(path) then error("no drawing called " .. name, 2) end
+    local s
+    for _, open in ipairs(app.sprites) do if open.filename == path then s = open end end
+    s = s or app.open(path) or error("could not open " .. name, 2)
+    target, layer, label, tipped = s, nil, name, nil
+    app.sprite = s
+    for _, l in ipairs(s.layers) do if l.name == (on or config.layer) then layer = l end end
+    if on and not layer then error("no layer called " .. tostring(on) .. " in " .. name, 2) end
+    layer = layer or app.layer
+    app.layer = layer
+  end
+  function env.dot(x, y, color) whole(x, y, color); stroke("pencil", color, { Point(x, y) }) end
+  function env.line(x0, y0, x1, y1, color) whole(x0, y0, x1, y1, color); line(x0, y0, x1, y1, color) end
+  function env.rect(x, y, w, h, color)
+    whole(x, y, w, h, color)
+    stroke("filled_rectangle", color, { Point(x, y), Point(x + w - 1, y + h - 1) })
+  end
+  function env.rows(x, y, lines, legend)                             -- a detail drawn as text, one undo step
+    whole(x, y)
+    local runs = {}
+    for j, text in ipairs(lines) do
+      local i = 1
+      while i <= #text do
+        local key, last = text:sub(i, i), i
+        while text:sub(last + 1, last + 1) == key do last = last + 1 end
+        if key ~= "." and key ~= " " then
+          local color = legend[key] or error("row " .. j .. ": '" .. key .. "' is not in the legend", 2)
+          whole(color)
+          runs[#runs + 1] = { x + i - 1, y + j - 1, x + last - 1, y + j - 1, color }
+        end
+        i = last + 1
+      end
+    end
+    focus()
+    app.transaction("Live painting rows", function() for _, run in ipairs(runs) do line(table.unpack(run)) end end)
+  end
+  function env.pause() coroutine.yield() end                         -- show progress, carry on next tick
+  function env.save()
+    focus()
+    if not app.fs.isFile(target.filename) then error("this drawing was never saved: save it by hand first", 2) end
+    target:saveAs(target.filename)
+  end
+  return env
+end
+
+-- What is visible now, enlarged, so that the painter can look at its work. The drawing itself is not touched.
+local function preview()
+  local ok, err = pcall(function()
+    os.remove(file("preview.png"))
+    if not target then return end
+    local image = Image(target.width, target.height, ColorMode.RGB)
+    image:drawSprite(target, app.sprite == target and app.frame or 1)
+    local scale = math.max(1, 512 // math.max(target.width, target.height))
+    image:resize(target.width * scale, target.height * scale)
+    image:saveAs(file("preview.png"))
+  end)
+  return ok and "" or "\nno preview: " .. tostring(err)
+end
 
 local function finish(text, tip)
-  job, label, tipped = nil, nil, nil
-  report(text)
+  report(text .. preview())                  -- the picture is there before the answer is
+  job, label, tipped, target, layer = nil, nil, nil, nil, nil
   app.tip(tip, 4)
 end
 
@@ -71,10 +142,10 @@ local function tick()
     local f = io.open(file("in.lua"), "r")
     if not f then return end
     local code = f:read("a"); f:close(); os.remove(file("in.lua"))
-    env.root = prefs.root
     readConfig()                             -- so edits to it count at once
-    local fn, err = load(code, "strokes", "t", env)
+    local fn, err = load(code, "strokes", "t", helpers())
     if not fn then return finish("error: " .. err, "Live painting: could not read the strokes") end
+    target, layer = nil, nil
     job = coroutine.create(fn)
     report("painting")
   end
@@ -97,7 +168,8 @@ local function openRequest()
   local f = io.open(file("open.txt"), "r")
   if not f then return end
   local path = f:read("l"); f:close(); os.remove(file("open.txt"))
-  if not path or not app.fs.isFile(path) then return end
+  local kind = path and app.fs.fileExtension(path):lower()
+  if kind ~= "aseprite" and kind ~= "ase" or not app.fs.isFile(path) then return end
   for _, open in ipairs(app.sprites) do if open.filename == path then app.sprite = open; return end end
   app.open(path)
 end
@@ -106,6 +178,10 @@ local function start()
   if timer then timer:stop(); timer = nil end
   if not valid(prefs.root) then return end
   app.fs.makeAllDirectories(app.fs.joinPath(prefs.root, "tools", "live"))
+  if not app.fs.isFile(file(".gdignore")) then                       -- or Godot would import preview.png
+    local f = io.open(file(".gdignore"), "w")
+    if f then f:close() end
+  end
   local greeted = false
   timer = Timer{ interval = 0.06, ontick = function()
     if busy then return end                  -- a dialog may be open inside the last tick

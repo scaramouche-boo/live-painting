@@ -25,6 +25,7 @@ Both sides only read and write small files in `tools/live/` inside the project:
 |---|---|---|
 | `in.lua` | the painter | strokes to run; deleted once read |
 | `out.txt` | the extension | `ready`, `painting`, `done`, `closed` or `error: ...` |
+| `preview.png` | the extension | the drawing as it now looks, enlarged; there before `done` or `error` is |
 | `open.txt` | the Godot addon | path of a file to open; deleted once read |
 
 Write `in.lua` under another name first and then rename it, so it is never read half-finished.
@@ -34,9 +35,16 @@ Write `in.lua` under another name first and then rename it, so it is never read 
     pause()                            -- show progress, carry on a moment later
     line(0, 0, 15, 0, 1)
     dot(3, 3, 12)
+    rows(2, 8, {                       -- a detail drawn as text; "." and spaces are left alone
+      "..BB..",
+      ".BSSB.",
+    }, { B = c("brass", 6), S = c("signal", 5) })
     save()
 
-Colours are palette numbers, so files should be in indexed mode. All of Aseprite's own scripting works too.
+`edit("door")` alone paints nothing and gives a preview, which is how a painter looks before it starts.
+
+Colours are palette numbers, so files should be in indexed mode. Plain Lua (loops, functions, `math`, `string`,
+`table`) works around these commands; Aseprite's own scripting does not, see Safety.
 
 ## Settings: `live_painting.json`, next to `project.godot` (optional)
 
@@ -47,8 +55,12 @@ Colours are palette numbers, so files should be in indexed mode. All of Aseprite
 
 ## Safety
 
-`in.lua` is a script, and Aseprite runs it without asking. Anything that can write to `tools/live/` can therefore run
-code as you. Turn painting off when you do not need it, and do not install this for a project you do not trust.
+Strokes can only draw. They get the commands above and plain Lua, with no way to reach other files, other programs or
+Aseprite's own scripting. `edit` opens existing drawings inside the `art` folder and nothing else, and `save` writes only
+the drawing being painted.
+
+What remains: anything that can write to `tools/live/` can paint over your drawings, and a script with an endless loop
+freezes Aseprite. Turn painting off when you do not need it, and keep your art in version control.
 
 ## Licence
 
